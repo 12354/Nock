@@ -35,7 +35,14 @@ class NockRepository @Inject constructor(
     suspend fun getReminder(id: Long): Reminder? = reminderDao.getById(id)?.toDomain()
     suspend fun getAllReminders(): List<Reminder> = reminderDao.getAll().mapNotNull(ReminderEntity::toDomain)
 
-    suspend fun upsertGroup(g: Group, sortIndex: Int = 0): Long {
+    /**
+     * Insert or update a group. An existing group keeps its list position unless
+     * [sortIndex] is given, and always keeps its pause: a pause is changed only
+     * through EscalationEngine.setGroupPause, which re-plans the group's armed
+     * alarms along with it (writing it here would leave them out of step).
+     */
+    suspend fun upsertGroup(g: Group, sortIndex: Int? = null): Long {
+        val existing = if (g.id != 0L) groupDao.getById(g.id) else null
         val entity = GroupEntity(
             id = g.id,
             name = g.name,
@@ -43,9 +50,9 @@ class NockRepository @Inject constructor(
             icon = g.icon,
             overrideChainJson = g.overrideChain?.let { ChainJson.encode(it) },
             overrideRepeatIntervalMs = g.overrideChain?.repeatIntervalMs,
-            pausedUntilMs = g.pausedUntilMs,
+            pausedUntilMs = if (existing != null) existing.pausedUntilMs else g.pausedUntilMs,
             telegramSilentMirror = g.telegramSilentMirror,
-            sortIndex = sortIndex,
+            sortIndex = sortIndex ?: existing?.sortIndex ?: 0,
             seedKey = g.seedKey
         )
         return groupDao.upsert(entity)

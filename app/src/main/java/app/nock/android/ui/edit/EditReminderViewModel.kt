@@ -92,6 +92,11 @@ class EditReminderViewModel @Inject constructor(
     private val _state = MutableStateFlow(EditState())
     val state: StateFlow<EditState> = _state.asStateFlow()
 
+    // The reminder as it was loaded, and the editor state right after loading it:
+    // what leaving the editor compares against to tell an edit from a look.
+    private var loadedReminder: app.nock.android.domain.model.Reminder? = null
+    private var loadedState: EditState? = null
+
     private var aiDebounceJob: Job? = null
 
     init {
@@ -172,6 +177,8 @@ class EditReminderViewModel @Inject constructor(
                     vibrationPattern = r.vibrationPattern?.pulses ?: it.vibrationPattern,
                 )
             }
+            loadedReminder = r
+            loadedState = _state.value
         }
     }
 
@@ -322,8 +329,32 @@ class EditReminderViewModel @Inject constructor(
     suspend fun saveOnExit(): Boolean {
         val s = _state.value
         if (s.reminderId == 0L && s.name.isBlank() && s.nlInput.isBlank()) return false
+        // Opening an existing reminder and backing out without changing anything
+        // is not an edit: don't save it (a save re-arms, re-records history and
+        // re-checks rooms for nothing).
+        if (s.reminderId != 0L && !hasChanges(s)) return false
         return save()
     }
+
+    /** Whether [s] differs from the reminder as loaded in anything a save would persist. */
+    private fun hasChanges(s: EditState): Boolean {
+        val r = loadedReminder ?: return true
+        val loaded = loadedState ?: return true
+        if (r.id != s.reminderId) return true
+        val name = s.name.ifBlank { ctx.getString(R.string.default_reminder_name) }
+        return name != r.name ||
+            s.groupId != r.groupId ||
+            buildSchedule(s) != r.schedule ||
+            s.simpleVibration != r.simpleVibration ||
+            vibrationPatternFor(s) != r.vibrationPattern ||
+            (s.isCalendarReminder && (s.bufferMin != loaded.bufferMin || s.location.trim() != loaded.location.trim()))
+    }
+
+    // Persist the arranged pattern only for a regular reminder; an escalating
+    // one keeps a null pattern so toggling the mode is lossless on the row.
+    private fun vibrationPatternFor(s: EditState): VibrationPattern? = if (s.simpleVibration) {
+        s.vibrationPattern.takeIf { it.isNotEmpty() }?.let { VibrationPattern(it) } ?: VibrationPattern.DEFAULT
+    } else null
 
     /**
      * Persists the edit. Returns false (without saving) when the state can't
@@ -346,12 +377,10 @@ class EditReminderViewModel @Inject constructor(
         // Persist + (re-)arm as one mutex-guarded step. Doing saveReminder outside
         // the engine lock (as before) let a concurrent alarm fire observe the new
         // trigger against the old escalation row, or slip between the cancel and the
-        // re-arm. saveReminderAndArm closes that window.
-        // Persist the arranged pattern only for a regular reminder; an escalating
-        // one keeps a null pattern so toggling the mode is lossless on the row.
-        val pattern = if (s.simpleVibration) {
-            s.vibrationPattern.takeIf { it.isNotEmpty() }?.let { VibrationPattern(it) } ?: VibrationPattern.DEFAULT
-        } else null
+        // re-arm. saveReminderAndArm closes that window. With the schedule unchanged
+        // it keeps the occurrence already armed (and its live escalation) instead
+        // of the nextFire derived here.
+        val pattern = vibrationPatternFor(s)
         engine.saveReminderAndArm(
             id = s.reminderId,
             groupId = s.groupId,
@@ -416,10 +445,23 @@ class EditReminderViewModel @Inject constructor(
             // The cadence is anchored on a fixed start date. When the user didn't
             // pick one, anchor the grid at the first fire (now + interval) so the
             // schedule has a concrete origin and never drifts with completions.
-            val anchor = s.intervalStartMs ?: (System.currentTimeMillis() + interval)
-            Schedule.IntervalFromStart(interval, anchor)
+            val legacy = loadedReminder?.schedule as? Schedule.IntervalFromStart
+            if (s.intervalStartMs == null && legacy != null && legacy.startAtMs == null &&
+                legacy.intervalMs == interval
+            ) {
+                // An anchorless legacy interval left as it was stays as it was:
+                // anchoring it at "now + interval" on every save would move it.
+                legacy
+            } else {
+                val anchor = s.intervalStartMs ?: (System.currentTimeMillis() + interval)
+                Schedule.IntervalFromStart(interval, anchor)
+            }
         }
-        ScheduleKind.ON_UNLOCK -> Schedule.OnUnlock(System.currentTimeMillis())
+        // An unlock reminder that stays one keeps its arming time: re-arming it on
+        // every save would make it a different schedule (dropping an escalation
+        // already running since the last unlock) for a mere rename.
+        ScheduleKind.ON_UNLOCK -> loadedReminder?.schedule as? Schedule.OnUnlock
+            ?: Schedule.OnUnlock(System.currentTimeMillis())
         ScheduleKind.ROOM -> s.roomId?.let {
             Schedule.RoomAfter(it, s.roomAfterMinutes, s.roomFallbackMin * 60_000L, s.roomGraceMin * 60_000L)
         }

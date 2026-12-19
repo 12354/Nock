@@ -140,17 +140,33 @@ class EscalationEngine @Inject constructor(
         val group = repo.getGroup(reminder.groupId) ?: return
         val chain = effectiveChainFor(reminder, group)
         val now = time.nowMs()
-        if (isPaused(group, now)) return
 
-        // OnUnlock reminders use the unlock event itself as the trigger, not
-        // as a "deadline" to warn before. Pre-trigger stages (offset ≤ 0) and
-        // the at-trigger stage would otherwise all fire seconds after unlock;
-        // skip them and start at the first strictly-future stage so the
-        // escalation actually escalates over time.
-        val firstIdx = if (reminder.schedule is Schedule.OnUnlock) {
-            val firstFuture = chain.stages.indexOfFirst { it.offsetMs > 0 }
-            if (firstFuture >= 0) firstFuture else chain.stageDueAt(scheduledAtMs, now)
-        } else if (scheduledAtMs > now) {
+        if (reminder.schedule is Schedule.OnUnlock) {
+            // OnUnlock reminders use the unlock event itself as the moment the
+            // escalation BEGINS, not as a deadline to warn before. Treating it as
+            // a deadline would put every pre-trigger stage (and, with the default
+            // chain, the loud at-trigger ALARM) in the past, collapsing the chain
+            // to the loud alarm a second after unlock. So anchor the timeline the
+            // way an overdue boot replay does: the chain's first stage fires at
+            // the unlock and the rest follow at their usual spacing (with the
+            // default chain: VIBRATE now, TELEGRAM +5, ALARM_VIBRATE +8, ALARM
+            // +10 min). startedAtMs is synthetic here; the drift check leaves it
+            // alone because an OnUnlock trigger is never in the future.
+            val startedAt = scheduledAtMs - chain.stage(0).offsetMs
+            armNewLocked(reminder.id, group, chain, startedAt, 0, max(scheduledAtMs, now + 1_000L), now)
+            return
+        }
+
+        val (firstIdx, firstFire) = firstStageFrom(chain, scheduledAtMs, now)
+        armNewLocked(reminder.id, group, chain, scheduledAtMs, firstIdx, firstFire, now)
+    }
+
+    /**
+     * Where a chain whose timeline is anchored at [startedAtMs] starts when it is
+     * (re-)planned at [now]: the index of the first stage to fire, and when.
+     */
+    private fun firstStageFrom(chain: EscalationChain, startedAtMs: Long, now: Long): Pair<Int, Long> {
+        val idx = if (startedAtMs > now) {
             // The trigger is still in the future. Pre-trigger stages with a
             // negative offset may nonetheless already be in the past when the
             // reminder is due sooner than a stage's lead time (e.g. SILENT @
@@ -158,28 +174,51 @@ class EscalationEngine @Inject constructor(
             // is moved far into the future and back). Start at the first stage
             // that hasn't passed so none of them — and no Telegram — fire the
             // instant the reminder is saved.
-            chain.firstPendingStage(scheduledAtMs, now)
+            chain.firstPendingStage(startedAtMs, now)
         } else {
             // The trigger time is already here or overdue (late OS delivery,
             // boot replay, etc.): jump straight to the latest stage that is
             // already due so we show the right one instead of a stale-but-queued
             // earlier stage.
-            chain.stageDueAt(scheduledAtMs, now)
+            chain.stageDueAt(startedAtMs, now)
         }
-        val firstStage = chain.stage(firstIdx)
-        val firstFire = max(scheduledAtMs + firstStage.offsetMs, now + 1_000L)
+        return idx to max(startedAtMs + chain.stage(idx).offsetMs, now + 1_000L)
+    }
 
+    /**
+     * Persist and arm a fresh escalation row for [reminderId].
+     *
+     * A running pause (the group's own or "pause all") HOLDS the occurrence rather
+     * than skipping it: the row is written and armed exactly as usual — so nothing
+     * is lost and nothing has to remember to arm it later — but not to fire before
+     * the pause ends. When it fires then, onAlarmFiredLocked rings whatever stage
+     * the timeline has reached by that point; lifting the pause early releases it
+     * (see [setGroupPause] / [setGlobalPause]). Without this, a reminder saved,
+     * moved or completed during a timed pause had no row at all and simply never
+     * rang again once the pause ran out on its own.
+     */
+    private suspend fun armNewLocked(
+        reminderId: Long,
+        group: Group,
+        chain: EscalationChain,
+        startedAtMs: Long,
+        stageIndex: Int,
+        fireAtMs: Long,
+        now: Long,
+    ): Long {
+        val at = heldForPause(group, fireAtMs, now)
         val ent = ActiveEscalationEntity(
             id = 0,
-            reminderId = reminder.id,
-            startedAtMs = scheduledAtMs,
-            nextStageIndex = firstIdx,
-            nextFireAtMs = firstFire,
+            reminderId = reminderId,
+            startedAtMs = startedAtMs,
+            nextStageIndex = stageIndex,
+            nextFireAtMs = at,
             chainSnapshotJson = ChainJson.encode(chain),
             repeatIntervalMs = chain.repeatIntervalMs
         )
         val id = activeDao.upsert(ent)
-        scheduler.scheduleStage(id, firstFire, firstStage.type)
+        scheduler.scheduleStage(id, at, dueTypeAt(chain, startedAtMs, stageIndex, at))
+        return id
     }
 
     suspend fun startEscalationFromBoot(reminder: Reminder) {
@@ -187,25 +226,15 @@ class EscalationEngine @Inject constructor(
     }
 
     private suspend fun startEscalationFromBootLocked(reminder: Reminder) {
+        // A replay is a fresh escalation anchored at the replay moment: first
+        // stage now, the rest at their usual spacing. (cancelActiveLocked first so
+        // a row armed meanwhile can't be orphaned by the upsert's REPLACE.)
+        cancelActiveLocked(reminder.id)
         val group = repo.getGroup(reminder.groupId) ?: return
-        if (isPaused(group, time.nowMs())) return
         val chain = effectiveChainFor(reminder, group)
-        val firstOffset = chain.stages.first().offsetMs
         val now = time.nowMs()
-        val syntheticStart = now - firstOffset
-        val first = max(syntheticStart + firstOffset, now + 1_000L)
-
-        val ent = ActiveEscalationEntity(
-            id = 0,
-            reminderId = reminder.id,
-            startedAtMs = syntheticStart,
-            nextStageIndex = 0,
-            nextFireAtMs = first,
-            chainSnapshotJson = ChainJson.encode(chain),
-            repeatIntervalMs = chain.repeatIntervalMs
-        )
-        val id = activeDao.upsert(ent)
-        scheduler.scheduleStage(id, first, chain.stages.first().type)
+        val syntheticStart = now - chain.stage(0).offsetMs
+        armNewLocked(reminder.id, group, chain, syntheticStart, 0, now + 1_000L, now)
         history.replayedOverdue(reminder.name, reminder.nextFireAt, now)
     }
 
@@ -296,25 +325,24 @@ class EscalationEngine @Inject constructor(
             bluetoothPause.uncollect(esc.id)
         }
 
-        val chain = runCatching { ChainJson.decode(esc.chainSnapshotJson) }.getOrNull()
-            ?: settings.getStageChain()
+        val chain = chainOf(esc)
 
         val now = time.nowMs()
 
-        // The group (or everything, via the global pause) was paused after this
-        // escalation was armed. Don't ring; push
-        // the next fire out to when the pause ends and re-evaluate then (if the
+        // The group (or everything, via the global pause) is paused. Don't ring;
+        // hold the next fire until the pause ends and re-evaluate then (if the
         // pause has been extended again, this repeats; if it has been lifted, the
         // stage due at that point rings). Pausing therefore suppresses the alarm
         // without losing it. nextStageIndex is left untouched so the same stage is
-        // reconsidered when the pause lifts. Unpausing early re-arms the group
-        // (see rearmGroup / unpauseGroup) to restore the original, earlier time.
+        // reconsidered when the pause lifts; lifting it early releases the hold
+        // (see setGroupPause / setGlobalPause). Armed with the type of the stage
+        // that will be due THEN — a long pause turns a gentle pending stage into a
+        // loud catch-up, which must get a setAlarmClock alarm and the takeover.
         val pausedUntil = pausedUntil(group, now)
         if (pausedUntil != null) {
             val resumeAt = max(pausedUntil, now + 1_000L)
-            val pendingType = chain.stage(esc.nextStageIndex.coerceIn(0, chain.lastIndex)).type
             activeDao.update(esc.copy(nextFireAtMs = resumeAt))
-            scheduler.scheduleStage(esc.id, resumeAt, pendingType)
+            scheduler.scheduleStage(esc.id, resumeAt, dueTypeAt(chain, esc.startedAtMs, esc.nextStageIndex, resumeAt))
             return null
         }
 
@@ -359,8 +387,9 @@ class EscalationEngine @Inject constructor(
         // instead re-arm the alarm for the real time and bail — correcting the
         // state rather than mis-firing it.
         if (now < esc.nextFireAtMs - SANITY_TOLERANCE_MS) {
-            val pendingType = chain.stage(esc.nextStageIndex.coerceIn(0, chain.lastIndex)).type
-            scheduler.scheduleStage(esc.id, esc.nextFireAtMs, pendingType)
+            scheduler.scheduleStage(
+                esc.id, esc.nextFireAtMs, dueTypeAt(chain, esc.startedAtMs, esc.nextStageIndex, esc.nextFireAtMs)
+            )
             return null
         }
 
@@ -385,7 +414,7 @@ class EscalationEngine @Inject constructor(
         if (bluetoothPause.isActive()) {
             val recheckAt = now + BLUETOOTH_RECHECK_MS
             activeDao.update(esc.copy(nextFireAtMs = recheckAt))
-            scheduler.scheduleStage(esc.id, recheckAt, stage.type)
+            scheduler.scheduleStage(esc.id, recheckAt, dueTypeAt(chain, esc.startedAtMs, esc.nextStageIndex, recheckAt))
             bluetoothPause.markDeferred(esc.id, recheckAt)
             return null
         }
@@ -402,7 +431,7 @@ class EscalationEngine @Inject constructor(
         if (reminder.simpleVibration) {
             val pattern = reminder.vibrationPattern ?: VibrationPattern.DEFAULT
             notifier.showRegular(shown, group, escalationId, pattern)
-            history.fired(reminder.name, stage.type, esc.startedAtMs, now)
+            history.fired(reminder.name, stage.type, esc.startedAtMs, esc.nextFireAtMs, now)
             // Only single-vibration reminders lead a collection with no escalating
             // member (CollectedAlarm.pickLead), so they all auto-complete together.
             val followers = bluetoothPause.followersOf(esc.id)
@@ -441,7 +470,7 @@ class EscalationEngine @Inject constructor(
             StageType.ALARM_VIBRATE -> notifier.showAlarmVibrate(shown, group, escalationId)
             StageType.ALARM -> notifier.showAlarm(shown, group, escalationId)
         }
-        history.fired(reminder.name, stage.type, esc.startedAtMs, now)
+        history.fired(reminder.name, stage.type, esc.startedAtMs, esc.nextFireAtMs, now)
 
         // Arm the next stage (or the repeat) and persist it BEFORE the caller does
         // any Telegram send. The send runs outside the lock and can block or be
@@ -459,7 +488,7 @@ class EscalationEngine @Inject constructor(
             val nextStage = chain.stage(nextIdx)
             val nextAt = max(esc.startedAtMs + nextStage.offsetMs, now + 1_000L)
             activeDao.update(esc.copy(nextStageIndex = nextIdx, nextFireAtMs = nextAt))
-            scheduler.scheduleStage(esc.id, nextAt, nextStage.type)
+            scheduler.scheduleStage(esc.id, nextAt, dueTypeAt(chain, esc.startedAtMs, nextIdx, nextAt))
         }
         return pendingSend
     }
@@ -470,7 +499,7 @@ class EscalationEngine @Inject constructor(
     }
 
     private suspend fun doneLocked(escalationId: Long) {
-        val esc = activeDao.getById(escalationId) ?: return
+        val esc = activeDao.getById(escalationId) ?: return clearOrphanLocked(escalationId)
         // Done completes only THIS reminder, even inside a collected alarm — they
         // are usually separate to-dos. If it led one, the next reminder in it takes
         // over (and fires now); if it rode along, it just leaves.
@@ -545,10 +574,22 @@ class EscalationEngine @Inject constructor(
         flushPendingTelegramDeletions()
     }
 
+    /**
+     * Done/Snooze arrived for an escalation whose row no longer exists (torn down
+     * by a sync import, a concurrent edit, …) while its alarm may still be ringing
+     * or its notification still posted. There is nothing left to complete or
+     * snooze, but the user pressed the button to make it stop: make sure it does,
+     * rather than leaving a ring nothing can silence.
+     */
+    private fun clearOrphanLocked(escalationId: Long) {
+        scheduler.cancel(escalationId)
+        notifier.cancel(escalationId)
+        if (AlarmService.ringingEscalationId == escalationId) notifier.stopAlarm()
+    }
+
     private suspend fun snoozeLocked(escalationId: Long) {
-        val esc = activeDao.getById(escalationId) ?: return
-        val chain = runCatching { ChainJson.decode(esc.chainSnapshotJson) }.getOrNull()
-            ?: settings.getStageChain()
+        val esc = activeDao.getById(escalationId) ?: return clearOrphanLocked(escalationId)
+        val chain = chainOf(esc)
         notifier.cancelStageVisuals(esc.id)
         // Only silence the ringing alarm if it's THIS escalation's (a snooze tapped
         // on a different reminder's pre-alarm notification must not stop an
@@ -583,14 +624,19 @@ class EscalationEngine @Inject constructor(
         // Telegram flush) so it survives the process being killed mid-flush, as done().
         // The resume stage's own type is what we arm with, so the loud stage still gets
         // a setAlarmClock-backed alarm rather than a deferrable one.
+        // A pause running right now (a stage posted before it began can still be
+        // snoozed) holds the resume until it ends, like every other arm.
+        val reminder = repo.getReminder(esc.reminderId)
+        val group = reminder?.let { repo.getGroup(it.groupId) }
+        val resumeAt = group?.let { heldForPause(it, snoozeUntil, now) } ?: snoozeUntil
         val updated = esc.copy(
             nextStageIndex = resumeStage,
-            nextFireAtMs = snoozeUntil,
+            nextFireAtMs = resumeAt,
             sentTelegramMessageIdsCsv = ""
         )
         activeDao.update(updated)
-        scheduler.scheduleStage(updated.id, snoozeUntil, chain.stage(resumeStage).type)
-        repo.getReminder(esc.reminderId)?.let { history.snoozed(it.name, snoozeUntil) }
+        scheduler.scheduleStage(updated.id, resumeAt, dueTypeAt(chain, esc.startedAtMs, resumeStage, resumeAt))
+        reminder?.let { history.snoozed(it.name, resumeAt) }
     }
 
     // Deleting a group cascade-deletes its reminders and their active_escalations
@@ -642,12 +688,21 @@ class EscalationEngine @Inject constructor(
                 val esc = activeDao.getById(escalationId) ?: return@mapNotNull null
                 if (esc.nextFireAtMs != recheckAt) return@mapNotNull null
                 val reminder = repo.getReminder(esc.reminderId) ?: return@mapNotNull null
-                val chain = runCatching { ChainJson.decode(esc.chainSnapshotJson) }.getOrNull()
-                    ?: settings.getStageChain()
+                val chain = chainOf(esc)
                 // A held stage was already due, so this is "now"; never earlier
                 // than the cursor's own due time, which would ring it early.
                 val storedIdx = esc.nextStageIndex.coerceIn(0, chain.lastIndex)
                 val fireAt = max(now + 1_000L, esc.startedAtMs + chain.stage(storedIdx).offsetMs)
+                // Its group is (now) paused as well: that pause keeps holding it,
+                // on its own rather than in the collected alarm, which must not
+                // wait for it.
+                val group = repo.getGroup(reminder.groupId)
+                val heldAt = group?.let { heldForPause(it, fireAt, now) } ?: fireAt
+                if (heldAt != fireAt) {
+                    activeDao.update(esc.copy(nextFireAtMs = heldAt))
+                    scheduler.scheduleStage(esc.id, heldAt, dueTypeAt(chain, esc.startedAtMs, storedIdx, heldAt))
+                    return@mapNotNull null
+                }
                 val dueType = chain.stage(
                     max(storedIdx, chain.stageDueAt(esc.startedAtMs, fireAt)).coerceAtMost(chain.lastIndex)
                 ).type
@@ -713,13 +768,12 @@ class EscalationEngine @Inject constructor(
         val alive = followers.sorted().mapNotNull { activeDao.getById(it) }
         val newLead = alive.firstOrNull() ?: return null
         if (alive.size > 1) bluetoothPause.collect(newLead.id, alive.drop(1).map { it.id })
-        val chain = runCatching { ChainJson.decode(newLead.chainSnapshotJson) }.getOrNull()
-            ?: settings.getStageChain()
-        val fireAt = time.nowMs() + 1_000L
-        val idx = max(newLead.nextStageIndex, chain.stageDueAt(newLead.startedAtMs, fireAt))
-            .coerceIn(0, chain.lastIndex)
+        val chain = chainOf(newLead)
+        val now = time.nowMs()
+        val group = repo.getReminder(newLead.reminderId)?.let { repo.getGroup(it.groupId) }
+        val fireAt = group?.let { heldForPause(it, now + 1_000L, now) } ?: (now + 1_000L)
         activeDao.update(newLead.copy(nextFireAtMs = fireAt))
-        scheduler.scheduleStage(newLead.id, fireAt, chain.stage(idx).type)
+        scheduler.scheduleStage(newLead.id, fireAt, dueTypeAt(chain, newLead.startedAtMs, newLead.nextStageIndex, fireAt))
         return newLead.id
     }
 
@@ -803,16 +857,99 @@ class EscalationEngine @Inject constructor(
     }
 
     /**
-     * Re-arm every group's reminders — the global-pause counterpart of
-     * [rearmGroup], run when "pause all" is lifted early. Groups still under their
-     * own pause are skipped by rearmGroupLocked, as is everything if the global
-     * pause is somehow still active.
+     * [fireAtMs], or the end of the pause covering [group] (its own or "pause
+     * all") when that runs later. The one place a pause turns into a hold.
      */
-    suspend fun rearmAllGroups() {
+    private suspend fun heldForPause(group: Group, fireAtMs: Long, now: Long): Long =
+        pausedUntil(group, now)?.let { max(fireAtMs, it) } ?: fireAtMs
+
+    /**
+     * Pause [groupId] until [untilMs] (null lifts its pause) and re-plan its armed
+     * escalations accordingly — the single entry point for changing a group's
+     * pause, so the alarms always match it:
+     *  - pausing (or extending a pause) holds every escalation that would fire
+     *    before the pause ends at its end, so nothing rings or wakes the screen
+     *    meanwhile, and nothing is lost;
+     *  - lifting it early (or shortening it) releases what the old pause was
+     *    holding: each fires at its own time again, or right away with the stage
+     *    due by now if that time has passed while it was held.
+     * Escalations the pause never touched (due after it ends, snoozed beyond it)
+     * keep their schedule.
+     */
+    suspend fun setGroupPause(groupId: Long, untilMs: Long?) {
         mutex.withLock {
-            repo.getGroups().forEach { rearmGroupLocked(it.id) }
+            val group = repo.getGroup(groupId) ?: return@withLock
+            val now = time.nowMs()
+            val before = pausedUntil(group, now)
+            repo.setGroupPause(groupId, untilMs)
+            replanPauseLocked(group.copy(pausedUntilMs = untilMs), before, now)
         }
         flushPendingTelegramDeletions()
+    }
+
+    /** [setGroupPause] for the global "pause all", applied to every group. */
+    suspend fun setGlobalPause(untilMs: Long?) {
+        mutex.withLock {
+            val now = time.nowMs()
+            val groups = repo.getGroups()
+            val before = groups.associate { it.id to pausedUntil(it, now) }
+            settings.setGlobalPauseUntil(untilMs)
+            groups.forEach { replanPauseLocked(it, before[it.id], now) }
+        }
+        flushPendingTelegramDeletions()
+    }
+
+    /**
+     * Move [group]'s escalations from the pause that ended at [before] (null: none
+     * was running) to the one now in force. An escalation sitting exactly at the
+     * old pause end is one that pause was holding (onAlarmFiredLocked and
+     * armNewLocked park held escalations there), so it is released to its natural
+     * time first; everything due before the new pause end is then held at it.
+     */
+    private suspend fun replanPauseLocked(group: Group, before: Long?, now: Long) {
+        val after = pausedUntil(group, now)
+        if (after == before) return
+        repo.getAllReminders()
+            .filter { it.groupId == group.id }
+            .forEach { reminder ->
+                val esc = activeDao.getByReminderId(reminder.id)
+                if (esc == null) {
+                    armUnarmedLocked(reminder, now)
+                    return@forEach
+                }
+                replanRowForPauseLocked(esc, before, after, now)
+            }
+    }
+
+    /** [replanPauseLocked] for one escalation, moving from the pause ending [before] to the one ending [after]. */
+    private suspend fun replanRowForPauseLocked(esc: ActiveEscalationEntity, before: Long?, after: Long?, now: Long) {
+        // Riding along with a collected alarm: its lead's alarm covers it.
+        if (isRidingAlongLocked(esc.id)) return
+        // Pausing silences whatever of it is ringing right now.
+        if (after != null && AlarmService.ringingEscalationId == esc.id) notifier.stopAlarm()
+        val chain = chainOf(esc)
+        val cursor = esc.nextStageIndex.coerceIn(0, chain.lastIndex)
+        val heldByOldPause = before != null && esc.nextFireAtMs == before
+        val base = if (heldByOldPause) {
+            max(now + 1_000L, esc.startedAtMs + chain.stage(cursor).offsetMs)
+        } else {
+            esc.nextFireAtMs
+        }
+        val fireAt = if (after != null) max(base, after) else base
+        if (fireAt == esc.nextFireAtMs) return
+        activeDao.update(esc.copy(nextFireAtMs = fireAt))
+        scheduler.scheduleStage(esc.id, fireAt, dueTypeAt(chain, esc.startedAtMs, cursor, fireAt))
+    }
+
+    /**
+     * Arm a time-based reminder that has no escalation row at all (e.g. one left
+     * unarmed by an older version that skipped arming during a pause): its stored
+     * occurrence if that is still ahead, else an overdue replay.
+     */
+    private suspend fun armUnarmedLocked(reminder: Reminder, now: Long) {
+        if (reminder.schedule is Schedule.OnUnlock) return
+        val trigger = reminder.nextFireAt ?: return
+        if (trigger < now) startEscalationFromBootLocked(reminder) else startEscalationAtLocked(reminder, trigger)
     }
 
     // Editing a group's chain/timing only writes the group row; the escalations
@@ -820,13 +957,13 @@ class EscalationEngine @Inject constructor(
     // so a changed chain wouldn't take effect until each reminder next fires (or a
     // reboot). Re-arm them now so the edit applies immediately — including chains
     // already in flight: a user who changes the schedule does not expect the old
-    // one to keep firing. This mirrors moving a reminder — startEscalationAt tears
-    // the stale chain down (cancelling its alarm, stopping a live ring, deleting
-    // any Telegram it already sent) and re-arms from the reminder's current trigger
-    // at the stage that is due now under the new chain.
+    // one to keep firing.
     //
-    // Paused groups (their own pause or "pause all") are left untouched — pause
-    // owns arming, and startEscalationAt would tear the chain down without re-arming.
+    // Only escalations whose chain actually changed are touched, and each keeps
+    // its occurrence and progress (see rechainLocked): re-arming from scratch
+    // would turn a snoozed or held alarm into a loud ring a second later, jump an
+    // overdue boot replay straight to the loud stage, and delete the Telegram
+    // messages it already sent — on every save of the group editor.
     suspend fun rearmGroup(groupId: Long) {
         mutex.withLock { rearmGroupLocked(groupId) }
         flushPendingTelegramDeletions()
@@ -834,15 +971,49 @@ class EscalationEngine @Inject constructor(
 
     private suspend fun rearmGroupLocked(groupId: Long) {
         val group = repo.getGroup(groupId) ?: return
-        if (isPaused(group, time.nowMs())) return
+        val now = time.nowMs()
         repo.getAllReminders()
             .filter { it.groupId == groupId }
             .forEach { reminder ->
-                // OnUnlock reminders are event-triggered, not time-armed.
-                if (reminder.schedule is Schedule.OnUnlock) return@forEach
-                val trigger = reminder.nextFireAt ?: return@forEach
-                startEscalationAtLocked(reminder, trigger)
+                val esc = activeDao.getByReminderId(reminder.id)
+                if (esc == null) {
+                    armUnarmedLocked(reminder, now)
+                    return@forEach
+                }
+                if (isRidingAlongLocked(esc.id)) return@forEach
+                rechainLocked(reminder, group, esc, now)
             }
+    }
+
+    /**
+     * Switch [esc] in place to [reminder]'s current effective chain (no-op when it
+     * is unchanged), keeping its occurrence: the timeline (startedAtMs), the row
+     * id, the Telegram messages sent and any notification shown all stay. The next
+     * stage is re-planned on the new chain; once the escalation is in flight
+     * (its first stage has come due), never earlier than it was already going to
+     * fire, so a snooze, a pause hold or a Bluetooth hold stays in force and
+     * nothing that just rang rings again right away.
+     */
+    private suspend fun rechainLocked(reminder: Reminder, group: Group, esc: ActiveEscalationEntity, now: Long) {
+        val chain = effectiveChainFor(reminder, group)
+        val old = runCatching { ChainJson.decode(esc.chainSnapshotJson) }.getOrNull()
+        if (old == chain) return
+        var (idx, fireAt) = firstStageFrom(chain, esc.startedAtMs, now)
+        val inFlight = old == null || now >= esc.startedAtMs + old.stage(0).offsetMs
+        if (inFlight && fireAt < esc.nextFireAtMs) {
+            fireAt = esc.nextFireAtMs
+            idx = max(idx, chain.stageDueAt(esc.startedAtMs, fireAt)).coerceAtMost(chain.lastIndex)
+        }
+        fireAt = heldForPause(group, fireAt, now)
+        activeDao.update(
+            esc.copy(
+                nextStageIndex = idx,
+                nextFireAtMs = fireAt,
+                chainSnapshotJson = ChainJson.encode(chain),
+                repeatIntervalMs = chain.repeatIntervalMs,
+            )
+        )
+        scheduler.scheduleStage(esc.id, fireAt, dueTypeAt(chain, esc.startedAtMs, idx, fireAt))
     }
 
     // The global stage chain is the effective chain for every group that has no
@@ -857,6 +1028,26 @@ class EscalationEngine @Inject constructor(
         }
         flushPendingTelegramDeletions()
     }
+
+    /** The chain [esc] was armed with (the current default if its snapshot is unreadable). */
+    private suspend fun chainOf(esc: ActiveEscalationEntity): EscalationChain =
+        runCatching { ChainJson.decode(esc.chainSnapshotJson) }.getOrNull() ?: settings.getStageChain()
+
+    /**
+     * The type of the stage a chain on [startedAtMs] rings when it fires at
+     * [atMs]: the latest stage due by then, never behind [cursor] — exactly what
+     * onAlarmFiredLocked will pick. Every arm uses it, so an alarm that will ring
+     * a loud stage is always scheduled as one (setAlarmClock, takeover) even when
+     * the cursor still points at a gentler stage.
+     */
+    private fun dueTypeAt(chain: EscalationChain, startedAtMs: Long, cursor: Int, atMs: Long): StageType {
+        val idx = max(cursor.coerceIn(0, chain.lastIndex), chain.stageDueAt(startedAtMs, atMs))
+        return chain.stage(idx.coerceAtMost(chain.lastIndex)).type
+    }
+
+    /** Whether [escalationId] rides along with a live collected alarm (its lead's alarm covers it). */
+    private suspend fun isRidingAlongLocked(escalationId: Long): Boolean =
+        bluetoothPause.leadOf(escalationId)?.let { activeDao.getById(it) } != null
 
     suspend fun cancelActive(reminderId: Long) {
         mutex.withLock { cancelActiveLocked(reminderId) }
@@ -953,20 +1144,8 @@ class EscalationEngine @Inject constructor(
             repo.updateFireState(reminder.id, now, reminder.lastCompletedAt)
 
             val chain = effectiveChainFor(reminder, group)
-            val firstOffset = chain.stages.first().offsetMs
-            val syntheticStart = now - firstOffset
-            val first = max(syntheticStart + firstOffset, now + 1_000L)
-            val ent = ActiveEscalationEntity(
-                id = 0,
-                reminderId = reminder.id,
-                startedAtMs = syntheticStart,
-                nextStageIndex = 0,
-                nextFireAtMs = first,
-                chainSnapshotJson = ChainJson.encode(chain),
-                repeatIntervalMs = chain.repeatIntervalMs
-            )
-            val id = activeDao.upsert(ent)
-            scheduler.scheduleStage(id, first, chain.stages.first().type)
+            val syntheticStart = now - chain.stage(0).offsetMs
+            armNewLocked(reminder.id, group, chain, syntheticStart, 0, now + 1_000L, now)
             true
         }
         flushPendingTelegramDeletions()
@@ -976,7 +1155,10 @@ class EscalationEngine @Inject constructor(
     // Triggered by UnlockReceiver. Fires any armed OnUnlock reminders by
     // starting their escalation chain "now". Skips reminders that are
     // already actively escalating so a re-unlock during the escalation
-    // window doesn't spawn a second chain for the same reminder.
+    // window doesn't spawn a second chain for the same reminder, and those in a
+    // paused group: they stay armed and fire on the first unlock after the pause
+    // (holding this unlock's chain to the pause end would ring it there already
+    // escalated to its loud stage).
     suspend fun fireUnlockReminders() {
         mutex.withLock {
             val now = time.nowMs()
@@ -984,6 +1166,8 @@ class EscalationEngine @Inject constructor(
                 if (reminder.schedule !is Schedule.OnUnlock) return@forEach
                 if (reminder.nextFireAt == null) return@forEach
                 if (activeDao.getByReminderId(reminder.id) != null) return@forEach
+                val group = repo.getGroup(reminder.groupId) ?: return@forEach
+                if (isPaused(group, now)) return@forEach
                 startEscalationAtLocked(reminder, now)
             }
         }
@@ -1008,46 +1192,84 @@ class EscalationEngine @Inject constructor(
     }
 
     private suspend fun rescheduleAllLocked(recomputeWallClock: Boolean = false) {
-            activeDao.getAll().forEach { esc ->
-                val chain = runCatching { ChainJson.decode(esc.chainSnapshotJson) }.getOrNull() ?: return@forEach
-                // Riding along with a collected alarm: its lead's alarm covers it.
-                if (bluetoothPause.leadOf(esc.id)?.let { activeDao.getById(it) } != null) return@forEach
-                // A wall-clock change shifts what local time-of-day a stored fire
-                // time means. For an escalation that hasn't begun firing, re-derive
-                // its reminder's next occurrence in the current zone and re-arm, so
-                // a daily 09:00 alarm still rings at 09:00 local. An already-firing
-                // escalation is left on its stored time so a TZ change can't
-                // silently cancel a live ring.
-                if (recomputeWallClock && time.nowMs() < esc.startedAtMs) {
-                    val reminder = repo.getReminder(esc.reminderId)
-                    if (reminder != null && reminder.schedule !is Schedule.OnUnlock) {
-                        val next = reminder.schedule.nextFireFrom(time.nowMs(), reminder.lastCompletedAt)
-                        if (next != null && kotlin.math.abs(next - esc.startedAtMs) > SANITY_TOLERANCE_MS) {
-                            repo.updateFireState(reminder.id, next, reminder.lastCompletedAt)
-                            startEscalationAtLocked(reminder.copy(nextFireAt = next), next)
-                            return@forEach
-                        }
-                    }
-                }
-                val type = chain.stage(esc.nextStageIndex.coerceAtMost(chain.lastIndex)).type
-                scheduler.scheduleStage(esc.id, esc.nextFireAtMs, type)
-            }
-            repo.getAllReminders().forEach { reminder ->
-                // OnUnlock reminders are event-triggered, never time-triggered;
-                // boot/time changes must not fire them.
-                if (reminder.schedule is Schedule.OnUnlock) return@forEach
-                val active = activeDao.getByReminderId(reminder.id)
-                if (active != null) return@forEach
-                val now = time.nowMs()
-                val nextFromSchedule = reminder.schedule.nextFireFrom(now, reminder.lastCompletedAt) ?: return@forEach
-                val overdue = reminder.nextFireAt != null && reminder.nextFireAt < now
-                if (overdue) {
-                    startEscalationFromBootLocked(reminder)
-                } else {
-                    repo.updateFireState(reminder.id, nextFromSchedule, reminder.lastCompletedAt)
-                    startEscalationAtLocked(reminder.copy(nextFireAt = nextFromSchedule), nextFromSchedule)
+        activeDao.getAll().forEach { esc ->
+            // An unreadable snapshot still gets its alarm back (on the current
+            // default chain, as onAlarmFired would fire it) rather than being
+            // skipped and left without one for good.
+            val chain = chainOf(esc)
+            // Riding along with a collected alarm: its lead's alarm covers it.
+            if (isRidingAlongLocked(esc.id)) return@forEach
+            val now = time.nowMs()
+            val reminder = repo.getReminder(esc.reminderId)
+            // A wall-clock change shifts what local time-of-day a stored fire
+            // time means. For an escalation that hasn't reached its trigger yet,
+            // re-derive its reminder's next occurrence in the current zone and
+            // re-arm, so a daily 09:00 alarm still rings at 09:00 local. An
+            // escalation past its trigger is left on its stored time so a TZ
+            // change can't silently cancel a live ring.
+            //
+            // Only a chain armed for the reminder's own scheduled occurrence
+            // (startedAtMs == nextFireAt) is re-derived. An overdue boot replay or
+            // a room detection re-anchors its chain at a synthetic start that can
+            // sit in the future; it stands for an occurrence that is already
+            // happening, which re-deriving would silently drop.
+            if (recomputeWallClock && reminder != null && now < esc.startedAtMs &&
+                reminder.schedule !is Schedule.OnUnlock && reminder.nextFireAt == esc.startedAtMs
+            ) {
+                val next = nextOccurrence(reminder, chain, now)
+                if (next != null && kotlin.math.abs(next - esc.startedAtMs) > SANITY_TOLERANCE_MS) {
+                    repo.updateFireState(reminder.id, next, reminder.lastCompletedAt)
+                    startEscalationAtLocked(reminder.copy(nextFireAt = next), next)
+                    return@forEach
                 }
             }
+            // A running pause holds whatever would fire before it ends (an import
+            // can bring one in; a boot during one must not ring held alarms).
+            val group = reminder?.let { repo.getGroup(it.groupId) }
+            val fireAt = group?.let { heldForPause(it, esc.nextFireAtMs, now) } ?: esc.nextFireAtMs
+            if (fireAt != esc.nextFireAtMs) activeDao.update(esc.copy(nextFireAtMs = fireAt))
+            scheduler.scheduleStage(esc.id, fireAt, dueTypeAt(chain, esc.startedAtMs, esc.nextStageIndex, fireAt))
+        }
+        repo.getAllReminders().forEach { reminder ->
+            // OnUnlock reminders are event-triggered, never time-triggered;
+            // boot/time changes must not fire them.
+            if (reminder.schedule is Schedule.OnUnlock) return@forEach
+            val active = activeDao.getByReminderId(reminder.id)
+            if (active != null) return@forEach
+            val now = time.nowMs()
+            // Nothing left to fire (e.g. a completed one-time reminder).
+            reminder.schedule.nextFireFrom(now, reminder.lastCompletedAt) ?: return@forEach
+            val stored = reminder.nextFireAt
+            when {
+                stored != null && stored < now -> startEscalationFromBootLocked(reminder)
+                // The stored occurrence is still ahead and still means the same
+                // instant: keep it. Re-deriving it from the schedule could pick an
+                // occurrence the user already completed early (a daily schedule
+                // ignores lastCompletedAt).
+                stored != null && !recomputeWallClock -> startEscalationAtLocked(reminder, stored)
+                else -> {
+                    val group = repo.getGroup(reminder.groupId) ?: return@forEach
+                    val next = nextOccurrence(reminder, effectiveChainFor(reminder, group), now)
+                        ?: return@forEach
+                    repo.updateFireState(reminder.id, next, reminder.lastCompletedAt)
+                    startEscalationAtLocked(reminder.copy(nextFireAt = next), next)
+                }
+            }
+        }
+    }
+
+    /**
+     * [reminder]'s next occurrence after [now] in the current zone, skipping any
+     * occurrence the user already completed during its lead-up (Done on an early
+     * stage of [chain]). Done on 08:55's VIBRATE for a 09:00 daily reminder already
+     * moved it to tomorrow; re-deriving "the next 09:00 after now" at 08:56 must
+     * not bring today's back.
+     */
+    private fun nextOccurrence(reminder: Reminder, chain: EscalationChain, now: Long): Long? {
+        val last = reminder.lastCompletedAt
+        val lead = -kotlin.math.min(0L, chain.stage(0).offsetMs)
+        val from = if (last != null) max(now, last + lead) else now
+        return reminder.schedule.nextFireFrom(from, last)
     }
 
     // ---- Compound operations for callers OUTSIDE the engine ----------------
@@ -1068,7 +1290,22 @@ class EscalationEngine @Inject constructor(
      */
     suspend fun replaceAllAndRearm(mutateDb: suspend () -> Unit) {
         mutex.withLock {
+            val before = activeDao.getAll()
             mutateDb()
+            // The replacement can wipe escalation rows wholesale (an import clears
+            // the table), and with each the only record of what it armed, posted,
+            // sent and is ringing. Undo all of that for every row that did not
+            // survive, exactly as cancelActiveLocked does for one: otherwise an
+            // alarm left ringing has no row for Done/Snooze to act on, its
+            // notification is stuck, its Telegram messages are stranded, and its
+            // AlarmManager alarm fires as an orphan.
+            before.filter { activeDao.getById(it.id) == null }.forEach { esc ->
+                bluetoothPause.uncollect(esc.id)
+                scheduler.cancel(esc.id)
+                notifier.cancel(esc.id)
+                if (AlarmService.ringingEscalationId == esc.id) notifier.stopAlarm()
+                enqueueTelegramDeletions(esc.sentTelegramMessageIdsCsv)
+            }
             rescheduleAllLocked()
         }
         flushPendingTelegramDeletions()
@@ -1091,8 +1328,24 @@ class EscalationEngine @Inject constructor(
         vibrationPattern: VibrationPattern? = null,
     ): Long {
         val savedId = mutex.withLock {
+            // An edit that leaves the schedule alone — a rename, a regroup, toggling
+            // the vibration mode, or just backing out of the editor — must not move
+            // the reminder off the occurrence it is armed for. The caller derives
+            // nextFireAt afresh from the schedule, which is the wrong occurrence
+            // whenever one is in progress: an escalation already past its trigger
+            // (today's would be skipped for tomorrow's), one the user completed
+            // early (a daily schedule ignores lastCompletedAt, so today's completed
+            // one would come back), or a snoozed one-shot (its snooze would be
+            // dropped and it would ring right away). So while it has a live
+            // escalation, keep its stored occurrence and that escalation as it is,
+            // only switching it to the (possibly changed) chain.
+            val prev = if (id != 0L) repo.getReminder(id) else null
+            val live = if (id != 0L) activeDao.getByReminderId(id) else null
+            val keepOccurrence = prev != null && live != null && prev.schedule == schedule &&
+                prev.nextFireAt != null
+            val trigger = if (keepOccurrence) prev!!.nextFireAt else nextFireAt
             val rowId = repo.saveReminder(
-                id, groupId, name, schedule, nextFireAt, lastCompletedAt, createdAt,
+                id, groupId, name, schedule, trigger, lastCompletedAt, createdAt,
                 simpleVibration, vibrationPattern,
             )
             // For an edit the id is already known: @Upsert returns the new rowid only
@@ -1102,13 +1355,30 @@ class EscalationEngine @Inject constructor(
             // the reminder re-armed (getReminder(-1) is null), so moving a reminder
             // mid-escalation left the stale escalation showing on the Today screen.
             val sid = if (id != 0L) id else rowId
-            // Tear down any escalation armed for the prior version of this reminder
-            // before arming the new one (REPLACE-on-reminderId would orphan its alarm).
-            cancelActiveLocked(sid)
-            // OnUnlock reminders are armed in the DB and fire on ACTION_USER_PRESENT,
-            // not on save, so they get no time-based escalation here.
-            if (nextFireAt != null && schedule !is Schedule.OnUnlock) {
-                repo.getReminder(sid)?.let { startEscalationAtLocked(it, nextFireAt) }
+            val saved = repo.getReminder(sid)
+            val group = saved?.let { repo.getGroup(it.groupId) }
+            if (keepOccurrence && saved != null && group != null) {
+                val now = time.nowMs()
+                var row = live!!
+                // Moved to another group: the old group's pause no longer holds it
+                // and the new group's does.
+                if (prev!!.groupId != saved.groupId) {
+                    val before = repo.getGroup(prev.groupId)?.let { pausedUntil(it, now) }
+                    replanRowForPauseLocked(row, before, pausedUntil(group, now), now)
+                    row = activeDao.getById(row.id) ?: row
+                }
+                rechainLocked(saved, group, row, now)
+            } else {
+                // Tear down any escalation armed for the prior version of this
+                // reminder before arming the new one (REPLACE-on-reminderId would
+                // orphan its alarm).
+                cancelActiveLocked(sid)
+                // OnUnlock reminders are armed in the DB and fire on
+                // ACTION_USER_PRESENT, not on save, so they get no time-based
+                // escalation here.
+                if (trigger != null && schedule !is Schedule.OnUnlock && saved != null) {
+                    startEscalationAtLocked(saved, trigger)
+                }
             }
             sid
         }

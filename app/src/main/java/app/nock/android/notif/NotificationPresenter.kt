@@ -43,12 +43,18 @@ class NotificationPresenter @Inject constructor(
 
     /**
      * The silent local notification that accompanies a TELEGRAM stage: a quiet
-     * heads-up on the phone that a Telegram message was just sent, without making
+     * heads-up on the phone that a Telegram message is being sent, without making
      * any sound or vibration. Same silent channel as [showSilent]; the suffix
-     * makes the reason explicit.
+     * makes the reason explicit — only when a bot is set up at all, since without
+     * one nothing is sent and the stage is just a silent notification.
      */
-    fun showTelegram(reminder: Reminder, group: Group, escalationId: Long) =
-        showSilent(reminder, group, escalationId, suffix = " (Telegram sent)")
+    suspend fun showTelegram(reminder: Reminder, group: Group, escalationId: Long) {
+        val configured =
+            !settings.get(SettingsRepository.KEY_TELEGRAM_TOKEN).isNullOrBlank() &&
+                !settings.get(SettingsRepository.KEY_TELEGRAM_CHAT).isNullOrBlank()
+        val suffix = if (configured) " " + ctx.getString(R.string.notif_telegram_sent) else ""
+        showSilent(reminder, group, escalationId, suffix = suffix)
+    }
 
     /**
      * A normal heads-up notification that plays the user-chosen pre-alarm sound.

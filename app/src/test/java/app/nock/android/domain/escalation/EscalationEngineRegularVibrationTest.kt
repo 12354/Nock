@@ -54,7 +54,7 @@ class EscalationEngineRegularVibrationTest {
 
         // …no escalation side effects…
         verify(exactly = 0) { h.notifier.showAlarm(any(), any(), any()) }
-        verify(exactly = 0) { h.notifier.showTelegram(any(), any(), any()) }
+        coVerify(exactly = 0) { h.notifier.showTelegram(any(), any(), any()) }
         coVerify(exactly = 0) { h.telegram.send(any(), any()) }
 
         // …the fired occurrence auto-completed (no Done needed) and the recurring

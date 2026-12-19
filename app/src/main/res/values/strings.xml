@@ -495,4 +495,6 @@
     <string name="rooms_wifi_off">WiFi (or WiFi scanning) is off — rooms can\'t be detected. The fallback time still fires.</string>
     <string name="rooms_delete_title">Delete "%1$s"?</string>
     <string name="rooms_delete_message">Reminders using this room will no longer detect it and will always fire at their fallback time.</string>
+    <!-- Appended to the TELEGRAM stage's silent notification when a bot is configured. -->
+    <string name="notif_telegram_sent">(Telegram sent)</string>
 </resources>

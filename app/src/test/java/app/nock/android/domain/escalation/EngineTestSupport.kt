@@ -31,9 +31,12 @@ const val MIN = 60_000L
 val NOW: Long = epochMs(2026, 5, 30, 9, 0)
 
 /**
- * The production default chain, but re-declared here with explicit offsets so the
- * tests document the exact timing they exercise and stay pinned even if the app
- * default changes.
+ * The chain most engine tests run on, declared here with explicit offsets so the
+ * tests document the exact timing they exercise. NOT the production default
+ * (DefaultChain.CHAIN, whose stages all sit at or before the trigger): this one
+ * has a single lead-in stage and the rest after the trigger, which exercises both
+ * sides. Tests whose behaviour depends on the production shape use
+ * DefaultChain.CHAIN explicitly.
  *   SILENT      @ -10 min (pre-trigger)
  *   TELEGRAM    @  +5 min
  *   ALARM_VIBRATE @ +8 min

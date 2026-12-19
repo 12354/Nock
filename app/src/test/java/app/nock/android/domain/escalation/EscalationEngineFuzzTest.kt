@@ -16,6 +16,7 @@ import app.nock.android.domain.model.VibrationPattern
 import app.nock.android.notif.NotificationPresenter
 import app.nock.android.telegram.TelegramResult
 import app.nock.android.telegram.TelegramSender
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -241,7 +242,7 @@ class EscalationEngineFuzzTest {
                 displayed += arg<Long>(2) to StageType.SILENT
             }
             // The TELEGRAM stage posts a silent local notification alongside the send.
-            every { notifier.showTelegram(any(), any(), any()) } answers {
+            coEvery { notifier.showTelegram(any(), any(), any()) } answers {
                 displayed += arg<Long>(2) to StageType.TELEGRAM
             }
             // The NOTIFICATION stage posts the audible pre-alarm notification.
@@ -303,6 +304,7 @@ class EscalationEngineFuzzTest {
             assertConsistent("after final flush")
 
             verifyTimeline()
+            releaseMocks()
             return log.size
         }
 
@@ -352,6 +354,7 @@ class EscalationEngineFuzzTest {
             assertConsistent("after concurrent final flush")
 
             verifyTimeline()
+            releaseMocks()
             return log.size
         }
 
@@ -795,9 +798,14 @@ class EscalationEngineFuzzTest {
                     "pending time != row.nextFireAtMs for $id ($where) ${ctx()}",
                     row.nextFireAtMs, p.atMs,
                 )
+                // The alarm is armed as the stage that will ring when it fires: the
+                // latest one due at its fire time, never behind the cursor (a long
+                // hold or snooze can make that a louder stage than the cursor's).
+                val dueAtFire = maxOf(idx, chain.stageDueAt(row.startedAtMs, row.nextFireAtMs))
+                    .coerceAtMost(chain.lastIndex)
                 assertEquals(
-                    "pending type != row stage type for $id ($where) ${ctx()}",
-                    chain.stage(idx).type, p.type,
+                    "pending type != due stage type for $id ($where) ${ctx()}",
+                    chain.stage(dueAtFire).type, p.type,
                 )
 
                 // Stale-after-move oracle: when the reminder currently points at a
@@ -866,6 +874,16 @@ class EscalationEngineFuzzTest {
                 "telegram ids not conserved: sent must equal live ∪ deleted ($where) ${ctx()}",
                 sentTelegrams, live + deletedTelegrams,
             )
+        }
+
+        /**
+         * Drop everything this world's mocks recorded. MockK keeps every recorded
+         * call (with a captured stack trace and, for suspend calls, the caller's
+         * continuation) reachable after the world is gone, and a run makes hundreds
+         * of thousands of them: left in place they exhaust the test JVM's heap.
+         */
+        private fun releaseMocks() {
+            clearMocks(repo, settings, scheduler, notifier, telegram, history, calendarTripDao)
         }
 
         /** After the run, every alarm's history must be well-formed. */

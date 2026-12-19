@@ -7,7 +7,9 @@ import app.nock.android.domain.model.StageType
  * several reminders held, they are presented as ONE alarm instead of a burst of
  * alarms one after another. One held escalation becomes the lead — it walks its
  * own chain and is what rings — and the others ride along silently; the lead
- * shows every name, and its Done completes them all.
+ * shows every name. Done completes only the reminder it is pressed for: if that
+ * is the lead, the next one takes over and rings in its place (single-vibration
+ * followers, which need no acknowledgement, complete when the lead fires).
  */
 object CollectedAlarm {
 

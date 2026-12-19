@@ -148,13 +148,38 @@ class EscalationEngineDoneTest {
         assertTrue(h.dao.rows.values.any { it.reminderId == r.id })
     }
 
-    @Test fun done_unknown_escalation_is_a_noop() = runTest {
+    @Test fun done_unknown_escalation_only_clears_its_leftovers() = runTest {
         val h = EngineHarness(now = NOW)
 
         h.engine.done(404L)
 
+        // Nothing to complete; its alarm/notification (if any survived) are cleared.
+        verify { h.scheduler.cancel(404L) }
+        verify { h.notifier.cancel(404L) }
         verify(exactly = 0) { h.notifier.stopAlarm() }
-        verify(exactly = 0) { h.scheduler.cancel(any()) }
+        verify(exactly = 0) { h.scheduler.scheduleStage(any(), any(), any()) }
+        assertTrue(h.dao.rows.isEmpty())
+    }
+
+    @Test fun done_on_a_ringing_alarm_whose_row_is_gone_still_stops_it() = runTest {
+        // Regression: a sync import wiped the row under a ringing alarm; Done then
+        // returned early and nothing could silence it.
+        val h = EngineHarness(now = NOW)
+        setRinging(404L)
+
+        h.engine.done(404L)
+
+        verify { h.notifier.stopAlarm() }
+    }
+
+    @Test fun snooze_on_a_ringing_alarm_whose_row_is_gone_still_stops_it() = runTest {
+        val h = EngineHarness(now = NOW)
+        setRinging(404L)
+
+        h.engine.snooze(404L)
+
+        verify { h.notifier.stopAlarm() }
+        verify(exactly = 0) { h.scheduler.scheduleStage(any(), any(), any()) }
     }
 
     // --- cancelActive -------------------------------------------------------
@@ -254,61 +279,104 @@ class EscalationEngineDoneTest {
 
     // --- rearmGroup --------------------------------------------------------
 
-    @Test fun rearmGroup_replaces_not_started_escalation_with_current_chain() = runTest {
-        // Editing a group's chain must take effect on its already-armed (but not
-        // yet firing) reminders right away — the stale escalation is torn down and
-        // a fresh one carrying the new chain is armed.
-        val h = EngineHarness(now = NOW)
-        val g = group(id = 100L)
-        val r = reminder(id = 1L, groupId = 100L, nextFireAt = NOW + 60 * MIN)
-        coEvery { h.repo.getGroup(100L) } returns g
-        coEvery { h.repo.getAllReminders() } returns listOf(r)
-        val newChain = EscalationChain(
-            stages = listOf(StageConfig(StageType.ALARM, 0L)),
-            repeatIntervalMs = 5 * MIN,
-        )
-        coEvery { h.repo.effectiveChain(g) } returns newChain
-        // Armed but not started: its occurrence trigger is still in the future.
-        val old = activeEntity(
-            id = 0L, reminderId = 1L, startedAtMs = NOW + 60 * MIN,
-            nextStageIndex = 0, nextFireAtMs = NOW + 50 * MIN, chain = TEST_CHAIN,
-        )
-        val oldId = h.dao.upsert(old)
+    private val newChain = EscalationChain(
+        stages = listOf(StageConfig(StageType.ALARM, 0L)),
+        repeatIntervalMs = 5 * MIN,
+    )
 
-        h.engine.rearmGroup(100L)
-
-        verify { h.scheduler.cancel(oldId) }
-        val rows = h.dao.rows.values.filter { it.reminderId == 1L }
-        assertEquals(1, rows.size)
-        assertEquals(ChainJson.encode(newChain), rows.single().chainSnapshotJson)
+    private fun EngineHarness.groupWith(reminder: app.nock.android.domain.model.Reminder, chain: EscalationChain, pausedUntilMs: Long? = null) {
+        val g = group(id = 100L, pausedUntilMs = pausedUntilMs)
+        coEvery { repo.getGroup(100L) } returns g
+        coEvery { repo.getReminder(reminder.id) } returns reminder
+        coEvery { repo.getAllReminders() } returns listOf(reminder)
+        coEvery { repo.effectiveChain(g) } returns chain
     }
 
-    @Test fun rearmGroup_rearms_in_flight_escalation_too() = runTest {
-        // A user who changes a group's schedule does not expect an already-firing
-        // chain to keep escalating on the old one. The stale in-flight escalation
-        // is torn down and re-armed under the new chain (like moving a task).
+    @Test fun rearmGroup_switches_not_started_escalation_to_current_chain() = runTest {
+        // Editing a group's chain must take effect on its already-armed (but not
+        // yet firing) reminders right away: re-planned on the new chain, in place.
         val h = EngineHarness(now = NOW)
-        val g = group(id = 100L)
-        val r = reminder(id = 1L, groupId = 100L, nextFireAt = NOW - 5 * MIN)
-        coEvery { h.repo.getGroup(100L) } returns g
-        coEvery { h.repo.getAllReminders() } returns listOf(r)
-        val newChain = EscalationChain(
-            stages = listOf(StageConfig(StageType.ALARM, 0L)),
-            repeatIntervalMs = 5 * MIN,
+        val r = reminder(id = 1L, groupId = 100L, nextFireAt = NOW + 60 * MIN)
+        h.groupWith(r, newChain)
+        // Armed but not started: its occurrence trigger is still in the future.
+        val oldId = h.dao.upsert(
+            activeEntity(
+                id = 0L, reminderId = 1L, startedAtMs = NOW + 60 * MIN,
+                nextStageIndex = 0, nextFireAtMs = NOW + 50 * MIN, chain = TEST_CHAIN,
+            )
         )
-        coEvery { h.repo.effectiveChain(g) } returns newChain
-        val inflight = activeEntity(
-            id = 0L, reminderId = 1L, startedAtMs = NOW - 5 * MIN,
-            nextStageIndex = 2, nextFireAtMs = NOW + MIN, chain = TEST_CHAIN,
-        )
-        val oldId = h.dao.upsert(inflight)
 
         h.engine.rearmGroup(100L)
 
-        verify { h.scheduler.cancel(oldId) }
-        val rows = h.dao.rows.values.filter { it.reminderId == 1L }
-        assertEquals(1, rows.size)
-        assertEquals(ChainJson.encode(newChain), rows.single().chainSnapshotJson)
+        val row = h.dao.rows.values.single()
+        assertEquals(oldId, row.id)
+        assertEquals(ChainJson.encode(newChain), row.chainSnapshotJson)
+        assertEquals(NOW + 60 * MIN, row.nextFireAtMs)
+        verify { h.scheduler.scheduleStage(oldId, NOW + 60 * MIN, StageType.ALARM) }
+    }
+
+    @Test fun rearmGroup_switches_in_flight_escalation_without_firing_early() = runTest {
+        // A user who changes a group's schedule does not expect an already-firing
+        // chain to keep escalating on the old one — but the switch must not ring
+        // anything sooner than it was going to, nor delete what it already sent.
+        val h = EngineHarness(now = NOW)
+        val r = reminder(id = 1L, groupId = 100L, nextFireAt = NOW - 5 * MIN)
+        h.groupWith(r, newChain)
+        val oldId = h.dao.upsert(
+            activeEntity(
+                id = 0L, reminderId = 1L, startedAtMs = NOW - 5 * MIN,
+                nextStageIndex = 2, nextFireAtMs = NOW + MIN, chain = TEST_CHAIN,
+                sentTelegramMessageIdsCsv = "77",
+            )
+        )
+
+        h.engine.rearmGroup(100L)
+
+        val row = h.dao.rows.values.single()
+        assertEquals(oldId, row.id)
+        assertEquals(ChainJson.encode(newChain), row.chainSnapshotJson)
+        assertEquals(NOW + MIN, row.nextFireAtMs)
+        assertEquals("77", row.sentTelegramMessageIdsCsv)
+        verify(exactly = 0) { h.scheduler.cancel(any()) }
+        verify { h.scheduler.scheduleStage(oldId, NOW + MIN, StageType.ALARM) }
+        assertTrue(h.pendingDeletionDao.getAll().isEmpty())
+    }
+
+    @Test fun rearmGroup_keeps_a_snoozed_alarm_snoozed() = runTest {
+        // Regression: re-arming from the trigger turned a snoozed loud alarm into
+        // a ring one second later.
+        val h = EngineHarness(now = NOW)
+        val r = reminder(id = 1L, groupId = 100L, nextFireAt = NOW - 30 * MIN)
+        h.groupWith(r, newChain)
+        val id = h.dao.upsert(
+            activeEntity(
+                id = 0L, reminderId = 1L, startedAtMs = NOW - 30 * MIN,
+                nextStageIndex = 3, nextFireAtMs = NOW + 8 * MIN, chain = TEST_CHAIN,
+            )
+        )
+
+        h.engine.rearmGroup(100L)
+
+        assertEquals(NOW + 8 * MIN, h.dao.rows.getValue(id).nextFireAtMs)
+        verify(exactly = 0) { h.scheduler.scheduleStage(any(), less(NOW + 8 * MIN), any()) }
+    }
+
+    @Test fun rearmGroup_leaves_an_unchanged_chain_alone() = runTest {
+        // The group editor saves on every exit; with nothing changed nothing moves.
+        val h = EngineHarness(now = NOW)
+        val r = reminder(id = 1L, groupId = 100L, nextFireAt = NOW - 30 * MIN)
+        h.groupWith(r, TEST_CHAIN)
+        val row = activeEntity(
+            id = 0L, reminderId = 1L, startedAtMs = NOW - 30 * MIN,
+            nextStageIndex = 3, nextFireAtMs = NOW + 8 * MIN, chain = TEST_CHAIN,
+        )
+        val id = h.dao.upsert(row)
+
+        h.engine.rearmGroup(100L)
+
+        assertEquals(row.copy(id = id), h.dao.rows.getValue(id))
+        verify(exactly = 0) { h.scheduler.scheduleStage(any(), any(), any()) }
+        verify(exactly = 0) { h.scheduler.cancel(any()) }
     }
 
     @Test fun rearmDefaultChainGroups_rearms_only_groups_without_override() = runTest {
@@ -320,6 +388,8 @@ class EscalationEngineDoneTest {
         coEvery { h.repo.getGroups() } returns listOf(defaultGroup, overrideGroup)
         coEvery { h.repo.getGroup(10L) } returns defaultGroup
         coEvery { h.repo.getGroup(20L) } returns overrideGroup
+        coEvery { h.repo.effectiveChain(defaultGroup) } returns newChain
+        coEvery { h.repo.effectiveChain(overrideGroup) } returns newChain
         coEvery { h.repo.getAllReminders() } returns listOf(
             reminder(id = 1L, groupId = 10L, nextFireAt = NOW + 60 * MIN),
             reminder(id = 2L, groupId = 20L, nextFireAt = NOW + 60 * MIN),
@@ -333,25 +403,27 @@ class EscalationEngineDoneTest {
 
         h.engine.rearmDefaultChainGroups()
 
-        verify { h.scheduler.cancel(defaultEsc) }
-        verify(exactly = 0) { h.scheduler.cancel(overrideEsc) }
+        assertEquals(ChainJson.encode(newChain), h.dao.rows.getValue(defaultEsc).chainSnapshotJson)
+        assertEquals(ChainJson.encode(TEST_CHAIN), h.dao.rows.getValue(overrideEsc).chainSnapshotJson)
+        verify(exactly = 0) { h.scheduler.scheduleStage(overrideEsc, any(), any()) }
     }
 
-    @Test fun rearmGroup_paused_group_is_a_noop() = runTest {
-        // Pause owns arming; rearm must not tear down a paused group's escalations.
+    @Test fun rearmGroup_in_a_paused_group_keeps_the_hold() = runTest {
         val h = EngineHarness(now = NOW)
-        val g = group(id = 100L, pausedUntilMs = NOW + 60 * MIN)
-        coEvery { h.repo.getGroup(100L) } returns g
-        coEvery { h.repo.getAllReminders() } returns listOf(reminder(id = 1L, groupId = 100L, nextFireAt = NOW + 60 * MIN))
-        val old = activeEntity(
-            id = 0L, reminderId = 1L, startedAtMs = NOW + 60 * MIN,
-            nextStageIndex = 0, nextFireAtMs = NOW + 50 * MIN,
+        val until = NOW + 90 * MIN
+        val r = reminder(id = 1L, groupId = 100L, nextFireAt = NOW + 60 * MIN)
+        h.groupWith(r, newChain, pausedUntilMs = until)
+        // Armed during the pause: held at its end.
+        val id = h.dao.upsert(
+            activeEntity(
+                id = 0L, reminderId = 1L, startedAtMs = NOW + 60 * MIN,
+                nextStageIndex = 0, nextFireAtMs = until,
+            )
         )
-        val id = h.dao.upsert(old)
 
         h.engine.rearmGroup(100L)
 
+        assertEquals(until, h.dao.rows.getValue(id).nextFireAtMs)
         verify(exactly = 0) { h.scheduler.cancel(any()) }
-        assertEquals(id, h.dao.getById(id)?.id)
     }
 }

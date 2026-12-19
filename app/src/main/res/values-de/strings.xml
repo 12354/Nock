@@ -495,4 +495,6 @@
     <string name="rooms_wifi_off">WLAN (oder WLAN-Suche) ist aus — Räume können nicht erkannt werden. Die Ausweichzeit klingelt trotzdem.</string>
     <string name="rooms_delete_title">„%1$s" löschen?</string>
     <string name="rooms_delete_message">Erinnerungen mit diesem Raum erkennen ihn nicht mehr und klingeln immer erst zur Ausweichzeit.</string>
+    <!-- Appended to the TELEGRAM stage's silent notification when a bot is configured. -->
+    <string name="notif_telegram_sent">(Telegram gesendet)</string>
 </resources>

@@ -113,10 +113,20 @@ class GroupEditorViewModel @Inject constructor(
             telegramSilentMirror = s.telegramSilentMirror,
             seedKey = s.seedKey,
         )
-        val id = repo.upsertGroup(group)
+        val upserted = repo.upsertGroup(group)
+        // @Upsert returns the new rowid only when it inserts, and -1 when it
+        // updates an existing row: an edited group keeps its own id.
+        val id = if (s.id != 0L) s.id else upserted
         // Apply a changed chain/timing to this group's already-armed reminders
-        // right away instead of waiting for each to next fire.
+        // right away instead of waiting for each to next fire. Only escalations
+        // whose chain actually changed are touched, so saving on every exit is
+        // harmless.
         engine.rearmGroup(id)
+        // upsertGroup never changes an existing group's pause; a changed one goes
+        // through the engine so its armed alarms are held / released with it.
+        if (s.id != 0L && repo.getGroup(id)?.pausedUntilMs != s.pausedUntilMs) {
+            engine.setGroupPause(id, s.pausedUntilMs)
+        }
         return id
     }
 

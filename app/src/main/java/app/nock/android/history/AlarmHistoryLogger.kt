@@ -64,10 +64,13 @@ class AlarmHistoryLogger @Inject constructor(
 
     /**
      * An escalation stage fired. [scheduledForMs] is the instant the reminder
-     * was due; comparing it to now is what reveals a late delivery.
+     * was due (shown as "due …"); [armedForMs] is when this particular stage was
+     * meant to fire. Lateness is measured against the latter: a stage that is
+     * MEANT to fire after the due time (a later stage, a repeat, the end of a
+     * snooze) is not late, while one the OS delivered behind its own alarm is.
      */
-    fun fired(name: String, stage: StageType, scheduledForMs: Long, nowMs: Long) {
-        val lateMs = nowMs - scheduledForMs
+    fun fired(name: String, stage: StageType, scheduledForMs: Long, armedForMs: Long, nowMs: Long) {
+        val lateMs = nowMs - armedForMs
         val detail = buildString {
             append("due ${clockFmt.format(Date(scheduledForMs))}")
             if (lateMs >= LATE_THRESHOLD_MS) append(" · ${humanDuration(lateMs)} late")

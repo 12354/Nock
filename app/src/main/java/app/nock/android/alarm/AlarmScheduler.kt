@@ -20,19 +20,35 @@ class AlarmScheduler @Inject constructor(
     fun scheduleStage(escalationId: Long, atMs: Long, stageType: StageType) {
         val isLoud = stageType == StageType.ALARM || stageType == StageType.ALARM_VIBRATE
         val pi = pendingIntent(escalationId, isLoud)
-        when (stageType) {
-            StageType.ALARM, StageType.ALARM_VIBRATE -> {
-                val showIntent = openAppPI()
-                am.setAlarmClock(AlarmManager.AlarmClockInfo(atMs, showIntent), pi)
-            }
-            else -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, pi)
-                } else {
-                    am.setExact(AlarmManager.RTC_WAKEUP, atMs, pi)
-                }
-            }
+        // Exact alarms (setAlarmClock included) need the "Alarms & reminders"
+        // special access on Android 12+, which the user can revoke at any time;
+        // without it these calls throw SecurityException — from a BroadcastReceiver
+        // or a ViewModel coroutine, i.e. a crash, and an escalation row left with
+        // no alarm at all. Degrade to the most precise inexact alarm instead: it
+        // still wakes the device, just possibly a few minutes late.
+        if (!canScheduleExact()) {
+            scheduleInexact(atMs, pi)
+            return
         }
+        try {
+            when (stageType) {
+                StageType.ALARM, StageType.ALARM_VIBRATE -> {
+                    val showIntent = openAppPI()
+                    am.setAlarmClock(AlarmManager.AlarmClockInfo(atMs, showIntent), pi)
+                }
+                else -> am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, pi)
+            }
+        } catch (_: SecurityException) {
+            // Access revoked between the check and the call.
+            scheduleInexact(atMs, pi)
+        }
+    }
+
+    private fun canScheduleExact(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+
+    private fun scheduleInexact(atMs: Long, pi: PendingIntent) {
+        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, pi)
     }
 
     fun cancel(escalationId: Long) {

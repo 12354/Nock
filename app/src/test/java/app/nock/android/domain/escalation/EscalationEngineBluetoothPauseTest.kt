@@ -67,7 +67,7 @@ class EscalationEngineBluetoothPauseTest {
         h.engine.onAlarmFired(row.id)
 
         coVerify(exactly = 0) { h.telegram.send(any(), any()) }
-        verify(exactly = 0) { h.notifier.showTelegram(any(), any(), any()) }
+        coVerify(exactly = 0) { h.notifier.showTelegram(any(), any(), any()) }
     }
 
     @Test fun recheck_while_still_paused_holds_again() = runTest {

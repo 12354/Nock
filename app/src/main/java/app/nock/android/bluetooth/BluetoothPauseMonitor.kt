@@ -79,6 +79,12 @@ class BluetoothPauseMonitor @Inject constructor(
     fun connectedSelected(): Set<String> {
         val selected = selectedAddresses()
         if (selected.isEmpty()) return emptySet()
+        // Without BLUETOOTH_CONNECT neither signal is trustworthy: the live check
+        // can't run, and the ACL broadcasts that maintain the tracked set aren't
+        // delivered, so the set would keep whatever it last held — a car that
+        // disconnected after the permission was revoked would pause every alarm
+        // indefinitely. Fail open: no pause rather than a stuck one.
+        if (!hasPermission()) return emptySet()
         val adapter = adapter()
         // Bluetooth off (or absent): nothing can be connected, whatever we tracked.
         if (adapter == null || !safeIsEnabled(adapter)) return emptySet()
@@ -88,19 +94,39 @@ class BluetoothPauseMonitor @Inject constructor(
     }
 
     fun onAclConnected(address: String) {
-        prefs.edit().putStringSet(KEY_CONNECTED, trackedConnected() + address).apply()
+        saveTracked(trackedConnected() + address)
     }
 
     fun onAclDisconnected(address: String) {
-        prefs.edit().putStringSet(KEY_CONNECTED, trackedConnected() - address).apply()
+        saveTracked(trackedConnected() - address)
     }
 
     fun onAdapterOff() {
-        prefs.edit().remove(KEY_CONNECTED).apply()
+        prefs.edit().remove(KEY_CONNECTED).remove(KEY_CONNECTED_BOOT).apply()
     }
 
-    private fun trackedConnected(): Set<String> =
-        prefs.getStringSet(KEY_CONNECTED, emptySet()).orEmpty().toSet()
+    /**
+     * The connections tracked from ACL broadcasts — only those seen since this
+     * boot. A shutdown sends no disconnect, so a set carried over from before a
+     * reboot (the phone switched off in the car) would otherwise report the car
+     * as connected forever and hold every alarm.
+     */
+    private fun trackedConnected(): Set<String> {
+        if (prefs.getInt(KEY_CONNECTED_BOOT, -1) != bootCount()) return emptySet()
+        return prefs.getStringSet(KEY_CONNECTED, emptySet()).orEmpty().toSet()
+    }
+
+    private fun saveTracked(addresses: Set<String>) {
+        prefs.edit()
+            .putStringSet(KEY_CONNECTED, addresses)
+            .putInt(KEY_CONNECTED_BOOT, bootCount())
+            .apply()
+    }
+
+    private fun bootCount(): Int =
+        runCatching {
+            android.provider.Settings.Global.getInt(ctx.contentResolver, android.provider.Settings.Global.BOOT_COUNT)
+        }.getOrDefault(0)
 
     // ---- Deferred escalations ---------------------------------------------
 
@@ -207,6 +233,7 @@ class BluetoothPauseMonitor @Inject constructor(
         private const val PREFS = "bluetooth_pause"
         private const val KEY_SELECTED = "selected"
         private const val KEY_CONNECTED = "connected"
+        private const val KEY_CONNECTED_BOOT = "connected_boot"
         private const val KEY_DEFERRED = "deferred"
         private const val KEY_COLLECTED = "collected"
         private const val KEY_NAME_PREFIX = "name:"

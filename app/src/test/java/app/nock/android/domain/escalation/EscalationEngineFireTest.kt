@@ -196,7 +196,7 @@ class EscalationEngineFireTest {
         h.engine.onAlarmFired(row.id)
 
         coVerify { h.telegram.send(any(), eq(false)) }
-        verify { h.notifier.showTelegram(any(), any(), eq(row.id)) }
+        coVerify { h.notifier.showTelegram(any(), any(), eq(row.id)) }
         assertEquals("999", h.dao.getById(row.id)!!.sentTelegramMessageIdsCsv)
     }
 

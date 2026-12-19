@@ -74,22 +74,14 @@ class RemindersViewModel @Inject constructor(
         viewModelScope.launch { pendingProcessor.delete(p.id) }
     }
 
+    // Pausing goes through the engine so the armed alarms follow the pause: held
+    // until it ends while it runs, released when it is lifted early.
     fun pauseGroupUntil(g: Group, untilMs: Long) {
-        viewModelScope.launch {
-            repo.setGroupPause(g.id, untilMs)
-        }
+        viewModelScope.launch { engine.setGroupPause(g.id, untilMs) }
     }
 
     fun unpauseGroup(g: Group) {
-        viewModelScope.launch {
-            repo.setGroupPause(g.id, null)
-            // Re-arm the group's reminders immediately. While paused, an armed
-            // escalation pushes its next fire out to the pause end; lifting the
-            // pause early must restore each reminder's real (earlier) schedule
-            // rather than wait for that deferred time. Also revives any reminder
-            // saved/completed during the pause, which got no escalation then.
-            engine.rearmGroup(g.id)
-        }
+        viewModelScope.launch { engine.setGroupPause(g.id, null) }
     }
 
     /** End of the "pause all" window as stored (may already be in the past). */
@@ -98,16 +90,11 @@ class RemindersViewModel @Inject constructor(
 
     /** Pause every group — and so every reminder — until [untilMs]. */
     fun pauseAllUntil(untilMs: Long) {
-        viewModelScope.launch { settings.setGlobalPauseUntil(untilMs) }
+        viewModelScope.launch { engine.setGlobalPause(untilMs) }
     }
 
     fun unpauseAll() {
-        viewModelScope.launch {
-            settings.setGlobalPauseUntil(null)
-            // Same reasoning as unpauseGroup, for every group at once. Groups
-            // still under their own pause stay untouched.
-            engine.rearmAllGroups()
-        }
+        viewModelScope.launch { engine.setGlobalPause(null) }
     }
 
     fun saveGroup(g: Group, sortIndex: Int = 0) {
